@@ -7,7 +7,7 @@ from io import BytesIO
 from PIL import Image
 from colorthief import ColorThief
 import numpy as np
-from flask import Flask
+from flask import Flask, request
 from threading import Thread
 
 def load_env(var):
@@ -39,6 +39,14 @@ def toggle():
     status = 'enabled' if sync_state['enabled'] else 'disabled'
     return {'status': status}, 200
 
+@app.route('/state', methods=['POST'])
+def set_state():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
+        return {'error': 'enabled must be a boolean'}, 400
+    sync_state['enabled'] = data['enabled']
+    return dict(sync_state), 200
+
 @app.route('/status')
 def status():
     return {'enabled': sync_state['enabled']}, 200
@@ -47,7 +55,8 @@ def get_access_token():
     auth = base64.b64encode(f"{config['spotify_client_id']}:{config['spotify_client_secret']}".encode()).decode()
     resp = requests.post('https://accounts.spotify.com/api/token',
                         headers={'Authorization': f'Basic {auth}'},
-                        data={'grant_type': 'refresh_token', 'refresh_token': config['spotify_refresh_token']})
+                        data={'grant_type': 'refresh_token', 'refresh_token': config['spotify_refresh_token']}, timeout=15)
+    resp.raise_for_status()
     return resp.json()['access_token']
 
 def ensure_token():
@@ -62,7 +71,8 @@ def get_spotify_track():
         return None
     token = ensure_token()
     resp = requests.get('https://api.spotify.com/v1/me/player/currently-playing',
-                       headers={'Authorization': f'Bearer {token}'})
+                       headers={'Authorization': f'Bearer {token}'}, timeout=15)
+    resp.raise_for_status()
     if resp.status_code != 200 or not resp.content:
         return None
     data = resp.json()
@@ -80,7 +90,8 @@ def get_ha_track():
     if not config['ha_token'] or not config['ha_entity']:
         return None
     resp = requests.get(f"{config['ha_url']}/api/states/{config['ha_entity']}",
-                       headers={'Authorization': f"Bearer {config['ha_token']}"})
+                       headers={'Authorization': f"Bearer {config['ha_token']}"}, timeout=15)
+    resp.raise_for_status()
     if resp.status_code != 200:
         return None
     data = resp.json()
@@ -101,7 +112,8 @@ def get_ha_track():
 
 def download_art(url, token=None):
     headers = {'Authorization': f'Bearer {token}'} if token else {}
-    resp = requests.get(url, headers=headers)
+    resp = requests.get(url, headers=headers, timeout=15)
+    resp.raise_for_status()
     return Image.open(BytesIO(resp.content))
 
 def brightness(c):
@@ -168,20 +180,38 @@ def apply_wled(colors):
             'pal': 0
         }]
     }
-    resp = requests.post(f"{config['wled_url']}/json/state", json=payload)
+    resp = requests.post(f"{config['wled_url']}/json/state", json=payload, timeout=15)
+    resp.raise_for_status()
     return resp.status_code == 200
+
+def report_error(source, error):
+    # Do not log request bodies, tokens, or artwork URLs.
+    response = getattr(error, 'response', None)
+    detail = f"HTTP {response.status_code}" if response is not None else type(error).__name__
+    print(f"{source}: {detail}; will retry", flush=True)
 
 def sync_loop():
     last_id = None
     while True:
         if sync_state['enabled']:
-            track = get_ha_track() or get_spotify_track()
+            track = None
+            for source, getter in [('Home Assistant', get_ha_track), ('Spotify', get_spotify_track)]:
+                try:
+                    track = getter()
+                except Exception as error:
+                    report_error(source, error)
+                if track:
+                    break
             if track and track['id'] != last_id:
-                print(f"{track['name']} - {track['artist']}")
-                img = download_art(track['art'], track.get('auth'))
-                colors = extract_colors(img)
-                apply_wled(colors)
-                last_id = track['id']
+                try:
+                    img = download_art(track['art'], track.get('auth'))
+                    colors = extract_colors(img)
+                    # A request may have been in flight when sync was disabled.
+                    if sync_state['enabled'] and apply_wled(colors):
+                        last_id = track['id']
+                        print(f"Synced {track['name']} - {track['artist']}", flush=True)
+                except Exception as error:
+                    report_error('Artwork/WLED', error)
         time.sleep(5)
 
 def main():
