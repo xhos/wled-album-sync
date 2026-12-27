@@ -179,7 +179,6 @@ def apply_wled(url, colors):
         return False
     payload = {
         'on': True,
-        'bri': 200,
         'transition': 20,
         'seg': [{
             'col': [[c[0], c[1], c[2]] for c in colors[:3]],
