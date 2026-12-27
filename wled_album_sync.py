@@ -178,20 +178,28 @@ def extract_colors(img, n=5):
     groups.sort(key=lambda x: x[1], reverse=True)
     return [vivid(c) for c, _ in groups[:n]]
 
+def save_wled(url, saved):
+    if url in saved:
+        return
+    resp = requests.get(f"{url}/json/state", timeout=5)
+    resp.raise_for_status()
+    before = resp.json()
+    saved[url] = {
+        'on': before['on'],
+        'seg': [{key: before['seg'][0][key] for key in ('id', 'col', 'fx', 'sx', 'ix', 'pal')}],
+    }
+
+def turn_on_wled(url):
+    # ledfx lights a strip that is off without wled reporting it as on
+    requests.post(f"{url}/json/state", json={'on': True}, timeout=5).raise_for_status()
+
 def apply_wled(url, colors, saved):
     # while something streams to the strip, leave it alone and retry once it stops
     info = requests.get(f"{url}/json/info", timeout=5)
     info.raise_for_status()
     if info.json().get('live'):
         return False
-    if url not in saved:
-        resp = requests.get(f"{url}/json/state", timeout=5)
-        resp.raise_for_status()
-        before = resp.json()
-        saved[url] = {
-            'on': before['on'],
-            'seg': [{key: before['seg'][0][key] for key in ('id', 'col', 'fx', 'sx', 'ix', 'pal')}],
-        }
+    save_wled(url, saved)
     payload = {
         'on': True,
         'transition': 20,
@@ -276,7 +284,7 @@ def get_track():
 
 def new_state():
     # ledfx maps an instance to whether it was last told to drive the strips
-    return {'id': None, 'colors': None, 'pending': set(), 'ledfx': {}, 'ledfx_saved': {}, 'wled_saved': {}}
+    return {'id': None, 'colors': None, 'pending': set(), 'woken': set(), 'ledfx': {}, 'ledfx_saved': {}, 'wled_saved': {}}
 
 def sync_ledfx(url, state, drive):
     saved = state['ledfx_saved'].setdefault(url, {})
@@ -313,6 +321,17 @@ def sync_once(state):
         if not sync_state['enabled']:
             return
         driven = sync_ledfx(url, state, drive) or driven
+    if driven:
+        # only once, so a strip turned off by hand stays off
+        for url in config['wled_urls']:
+            if url in state['woken'] or not sync_state['enabled']:
+                continue
+            try:
+                save_wled(url, state['wled_saved'])
+                turn_on_wled(url)
+                state['woken'].add(url)
+            except Exception as error:
+                report_error(f'WLED {url}', error)
     if driven or not track:
         return
     for url in sorted(state['pending']):
@@ -341,7 +360,7 @@ def restore(state):
             del state['wled_saved'][url]
         except Exception as error:
             report_error(f'WLED {url}', error)
-    state.update(id=None, colors=None, pending=set())
+    state.update(id=None, colors=None, pending=set(), woken=set())
 
 def sync_loop():
     state = new_state()
