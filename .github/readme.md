@@ -4,9 +4,9 @@ this is a simple standalone script that turns your wled lights into a visualizer
 
 ## setup
 
-required env: `WLED_URL`
+required env: `WLED_URLS` (comma separated)
 
-optional: `HTTP_PORT` (default: 8080)
+optional: `HTTP_PORT` (default: 8080), `LEDFX_URLS` (comma separated)
 
 at least one of `SPOTIFY_*` or `HA_*` is needed depending on which service you want to use
 
@@ -42,6 +42,10 @@ this thing should work with any media player supported by home assistant that pr
 `HA_URL` is the base url of your home assistant instance
 `HA_ENTITY` is the entity id of your media player. get it at https://my.home-assistant.io/redirect/entities. make sure you enable the `Entity ID` column in the table on the top right.
 
+## ledfx
+
+set `LEDFX_URLS` to recolor every active [LedFx](https://github.com/LedFx/LedFx) virtual that runs the scan effect: the main album color becomes the scan, the second one the background. strips that are being streamed to are left alone until the stream stops.
+
 ## usage
 
 ### direct
@@ -75,7 +79,8 @@ curl http://localhost:8080/status
         {
           services.wled-album-sync = {
             enable = true;
-            wledUrl = "http://10.0.0.85";
+            wledUrls = ["http://10.0.0.85"];
+            ledfxUrls = ["http://10.0.0.11:8888"];
             port = 8080;
 
             homeAssistant = {

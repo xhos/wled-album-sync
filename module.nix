@@ -17,9 +17,16 @@ in {
       description = "Environment file for secrets";
     };
 
-    wledUrl = lib.mkOption {
-      type = lib.types.str;
-      example = "http://10.0.0.85";
+    wledUrls = lib.mkOption {
+      type = lib.types.nonEmptyListOf lib.types.str;
+      example = ["http://10.0.0.85"];
+    };
+
+    ledfxUrls = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      example = ["http://10.0.0.11:8888"];
+      description = "LedFx instances whose active scan effects follow the album colors";
     };
 
     port = lib.mkOption {
@@ -58,7 +65,8 @@ in {
 
       environment =
         {
-          WLED_URL = cfg.wledUrl;
+          WLED_URLS = lib.concatStringsSep "," cfg.wledUrls;
+          LEDFX_URLS = lib.concatStringsSep "," cfg.ledfxUrls;
           HTTP_PORT = toString cfg.port;
         }
         // lib.optionalAttrs (cfg.homeAssistant.url != null) {

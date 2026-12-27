@@ -17,8 +17,12 @@ def load_env(var):
         sys.exit(1)
     return val
 
+def split_urls(val):
+    return [url.strip().rstrip('/') for url in val.split(',') if url.strip()]
+
 config = {
-    'wled_url': load_env('WLED_URL'),
+    'wled_urls': split_urls(load_env('WLED_URLS')),
+    'ledfx_urls': split_urls(os.getenv('LEDFX_URLS', '')),
     'ha_url': os.getenv('HA_URL'),
     'ha_token': os.getenv('HA_TOKEN'),
     'ha_entity': os.getenv('HA_ENTITY'),
@@ -167,7 +171,12 @@ def extract_colors(img, n=5):
             filtered.append(c)
     return [normalize(c, 140) for c in filtered]
 
-def apply_wled(colors):
+def apply_wled(url, colors):
+    # while something streams to the strip, leave it alone and retry once it stops
+    info = requests.get(f"{url}/json/info", timeout=5)
+    info.raise_for_status()
+    if info.json().get('live'):
+        return False
     payload = {
         'on': True,
         'bri': 200,
@@ -180,9 +189,28 @@ def apply_wled(colors):
             'pal': 0
         }]
     }
-    resp = requests.post(f"{config['wled_url']}/json/state", json=payload, timeout=15)
+    resp = requests.post(f"{url}/json/state", json=payload, timeout=15)
     resp.raise_for_status()
-    return resp.status_code == 200
+    return True
+
+def apply_ledfx(url, colors):
+    scan, background = ['#{:02x}{:02x}{:02x}'.format(*map(int, c)) for c in (colors[0], colors[min(1, len(colors) - 1)])]
+    wanted = {'color_scan': scan, 'background_color': background}
+    try:
+        resp = requests.get(f"{url}/api/virtuals", timeout=3)
+    except (requests.ConnectionError, requests.Timeout):
+        return  # the pc is off or ledfx isn't running
+    resp.raise_for_status()
+    for virtual_id, virtual in resp.json()['virtuals'].items():
+        effect = virtual.get('effect') or {}
+        # never touch inactive virtuals, setting an effect would activate them
+        if not virtual.get('active') or effect.get('type') != 'scan':
+            continue
+        current = effect['config']
+        if all(current.get(key) == color for key, color in wanted.items()):
+            continue
+        requests.put(f"{url}/api/virtuals/{virtual_id}/effects",
+                     json={'type': 'scan', 'config': wanted}, timeout=5).raise_for_status()
 
 def report_error(source, error):
     # Do not log request bodies, tokens, or artwork URLs.
@@ -190,28 +218,53 @@ def report_error(source, error):
     detail = f"HTTP {response.status_code}" if response is not None else type(error).__name__
     print(f"{source}: {detail}; will retry", flush=True)
 
+def get_track():
+    for source, getter in [('Home Assistant', get_ha_track), ('Spotify', get_spotify_track)]:
+        try:
+            track = getter()
+        except Exception as error:
+            report_error(source, error)
+            continue
+        if track:
+            return track
+    return None
+
+def sync_once(state):
+    track = get_track()
+    if not track:
+        return
+    if track['id'] != state['id']:
+        try:
+            colors = extract_colors(download_art(track['art'], track.get('auth')))
+        except Exception as error:
+            report_error('Artwork', error)
+            return
+        state.update(id=track['id'], colors=colors, pending=set(config['wled_urls']))
+        print(f"Syncing {track['name']} - {track['artist']}", flush=True)
+    # A request may have been in flight when sync was disabled.
+    for url in config['ledfx_urls']:
+        if not sync_state['enabled']:
+            return
+        try:
+            apply_ledfx(url, state['colors'])
+        except Exception as error:
+            report_error(f'LedFx {url}', error)
+    for url in sorted(state['pending']):
+        if not sync_state['enabled']:
+            return
+        try:
+            if apply_wled(url, state['colors']):
+                state['pending'].discard(url)
+        except Exception as error:
+            report_error(f'WLED {url}', error)
+
 def sync_loop():
-    last_id = None
+    state = {'id': None, 'colors': None, 'pending': set()}
     while True:
         if sync_state['enabled']:
-            track = None
-            for source, getter in [('Home Assistant', get_ha_track), ('Spotify', get_spotify_track)]:
-                try:
-                    track = getter()
-                except Exception as error:
-                    report_error(source, error)
-                if track:
-                    break
-            if track and track['id'] != last_id:
-                try:
-                    img = download_art(track['art'], track.get('auth'))
-                    colors = extract_colors(img)
-                    # A request may have been in flight when sync was disabled.
-                    if sync_state['enabled'] and apply_wled(colors):
-                        last_id = track['id']
-                        print(f"Synced {track['name']} - {track['artist']}", flush=True)
-                except Exception as error:
-                    report_error('Artwork/WLED', error)
+            sync_once(state)
+        else:
+            state['id'] = None  # reapply when sync is turned back on
         time.sleep(5)
 
 def main():
