@@ -44,7 +44,7 @@ this thing should work with any media player supported by home assistant that pr
 
 ## ledfx
 
-set `LEDFX_URLS` to recolor every active [LedFx](https://github.com/LedFx/LedFx) virtual that runs the scan effect: the main album color becomes the scan, the second one the background. strips that are being streamed to are left alone until the stream stops.
+set `LEDFX_URLS` to let the toggle drive [LedFx](https://github.com/LedFx/LedFx) too. turning sync on starts the scan effect on your strips, and every active virtual running scan gets the album colors. turning it off stops ledfx on the strips and restores the previous colors. while sync is off ledfx is never touched. when a home assistant speaker is playing, the strips use wled effects instead, since ledfx only hears its own pc.
 
 ## usage
 

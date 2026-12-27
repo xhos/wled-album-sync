@@ -9,7 +9,8 @@ from PIL import Image
 from colorthief import ColorThief
 import numpy as np
 from flask import Flask, request
-from threading import Thread
+from threading import Event, Thread
+from urllib.parse import urlsplit
 
 def load_env(var):
     val = os.getenv(var)
@@ -35,12 +36,14 @@ config = {
 
 token_state = {'token': None, 'expires_at': 0}
 sync_state = {'enabled': False}
+wake = Event()
 
 app = Flask(__name__)
 
 @app.route('/toggle', methods=['POST'])
 def toggle():
     sync_state['enabled'] = not sync_state['enabled']
+    wake.set()
     status = 'enabled' if sync_state['enabled'] else 'disabled'
     return {'status': status}, 200
 
@@ -50,6 +53,7 @@ def set_state():
     if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
         return {'error': 'enabled must be a boolean'}, 400
     sync_state['enabled'] = data['enabled']
+    wake.set()
     return dict(sync_state), 200
 
 @app.route('/status')
@@ -82,7 +86,7 @@ def get_spotify_track():
         return None
     data = resp.json()
     track = data.get('item')
-    if not track:
+    if not track or not data.get('is_playing'):
         return None
     return {
         'name': track['name'],
@@ -113,6 +117,7 @@ def get_ha_track():
         'art': art_url,
         'id': f"ha_{attrs.get('media_title')}_{attrs.get('media_artist')}",
         'auth': config['ha_token'],
+        'speaker': True,
     }
 
 def download_art(url, token=None):
@@ -173,12 +178,20 @@ def extract_colors(img, n=5):
     groups.sort(key=lambda x: x[1], reverse=True)
     return [vivid(c) for c, _ in groups[:n]]
 
-def apply_wled(url, colors):
+def apply_wled(url, colors, saved):
     # while something streams to the strip, leave it alone and retry once it stops
     info = requests.get(f"{url}/json/info", timeout=5)
     info.raise_for_status()
     if info.json().get('live'):
         return False
+    if url not in saved:
+        resp = requests.get(f"{url}/json/state", timeout=5)
+        resp.raise_for_status()
+        before = resp.json()
+        saved[url] = {
+            'on': before['on'],
+            'seg': [{key: before['seg'][0][key] for key in ('id', 'col', 'fx', 'sx', 'ix', 'pal')}],
+        }
     payload = {
         'on': True,
         'transition': 20,
@@ -194,24 +207,55 @@ def apply_wled(url, colors):
     resp.raise_for_status()
     return True
 
-def apply_ledfx(url, colors):
+def ledfx_call(method, url, path, body=None):
+    resp = requests.request(method, f"{url}/api/{path}", json=body, timeout=(3, 10))
+    resp.raise_for_status()
+    return resp.json()
+
+def ledfx_strips(url):
+    hosts = {urlsplit(wled).hostname for wled in config['wled_urls']}
+    devices = ledfx_call('GET', url, 'devices')['devices']
+    return {id for id, device in devices.items() if device['config'].get('ip_address') in hosts}
+
+def touches(virtual, strips):
+    return any(segment[0] in strips for segment in virtual['segments'])
+
+def is_scanning(virtual):
+    return virtual['active'] and (virtual.get('effect') or {}).get('type') == 'scan'
+
+def start_ledfx(url):
+    strips = ledfx_strips(url)
+    virtuals = ledfx_call('GET', url, 'virtuals')['virtuals']
+    for strip in strips:
+        if any(v['active'] and touches(v, {strip}) for v in virtuals.values()):
+            continue
+        for id, virtual in virtuals.items():
+            if virtual['is_device'] != strip:
+                continue
+            if (virtual.get('effect') or {}).get('type') != 'scan':
+                ledfx_call('POST', url, f'virtuals/{id}/effects', {'type': 'scan'})
+            ledfx_call('PUT', url, f'virtuals/{id}', {'active': True})
+
+def stop_ledfx(url, saved):
+    strips = ledfx_strips(url)
+    for id, virtual in ledfx_call('GET', url, 'virtuals')['virtuals'].items():
+        if id in saved and is_scanning(virtual):
+            ledfx_call('PUT', url, f'virtuals/{id}/effects', {'type': 'scan', 'config': saved[id]})
+            del saved[id]
+        if virtual['active'] and touches(virtual, strips):
+            ledfx_call('PUT', url, f'virtuals/{id}', {'active': False})
+
+def recolor_ledfx(url, colors, saved):
     scan, background = ['#{:02x}{:02x}{:02x}'.format(*map(int, c)) for c in (colors[0], colors[min(1, len(colors) - 1)])]
     wanted = {'color_scan': scan, 'background_color': background}
-    try:
-        resp = requests.get(f"{url}/api/virtuals", timeout=3)
-    except (requests.ConnectionError, requests.Timeout):
-        return  # the pc is off or ledfx isn't running
-    resp.raise_for_status()
-    for virtual_id, virtual in resp.json()['virtuals'].items():
-        effect = virtual.get('effect') or {}
+    for id, virtual in ledfx_call('GET', url, 'virtuals')['virtuals'].items():
         # never touch inactive virtuals, setting an effect would activate them
-        if not virtual.get('active') or effect.get('type') != 'scan':
+        if not is_scanning(virtual):
             continue
-        current = effect['config']
-        if all(current.get(key) == color for key, color in wanted.items()):
-            continue
-        requests.put(f"{url}/api/virtuals/{virtual_id}/effects",
-                     json={'type': 'scan', 'config': wanted}, timeout=5).raise_for_status()
+        current = {key: virtual['effect']['config'].get(key) for key in wanted}
+        saved.setdefault(id, current)
+        if current != wanted:
+            ledfx_call('PUT', url, f'virtuals/{id}/effects', {'type': 'scan', 'config': wanted})
 
 def report_error(source, error):
     # Do not log request bodies, tokens, or artwork URLs.
@@ -230,43 +274,87 @@ def get_track():
             return track
     return None
 
+def new_state():
+    # ledfx maps an instance to whether it was last told to drive the strips
+    return {'id': None, 'colors': None, 'pending': set(), 'ledfx': {}, 'ledfx_saved': {}, 'wled_saved': {}}
+
+def sync_ledfx(url, state, drive):
+    saved = state['ledfx_saved'].setdefault(url, {})
+    try:
+        if state['ledfx'].get(url) != drive:
+            if drive:
+                start_ledfx(url)
+            else:
+                stop_ledfx(url, saved)
+            state['ledfx'][url] = drive
+        if state['colors']:
+            recolor_ledfx(url, state['colors'], saved)
+        return drive
+    except (requests.ConnectionError, requests.Timeout):
+        return False  # the pc is off or ledfx isn't running
+    except Exception as error:
+        report_error(f'LedFx {url}', error)
+        return False
+
 def sync_once(state):
     track = get_track()
-    if not track:
-        return
-    if track['id'] != state['id']:
+    if track and track['id'] != state['id']:
         try:
             colors = extract_colors(download_art(track['art'], track.get('auth')))
+            state.update(id=track['id'], colors=colors, pending=set(config['wled_urls']))
+            print(f"Syncing {track['name']} - {track['artist']}", flush=True)
         except Exception as error:
             report_error('Artwork', error)
-            return
-        state.update(id=track['id'], colors=colors, pending=set(config['wled_urls']))
-        print(f"Syncing {track['name']} - {track['artist']}", flush=True)
-    # A request may have been in flight when sync was disabled.
+    # ledfx only hears its own pc, so it can't follow what a speaker plays
+    drive = not (track and track.get('speaker'))
+    driven = False
     for url in config['ledfx_urls']:
+        # A request may have been in flight when sync was disabled.
         if not sync_state['enabled']:
             return
-        try:
-            apply_ledfx(url, state['colors'])
-        except Exception as error:
-            report_error(f'LedFx {url}', error)
+        driven = sync_ledfx(url, state, drive) or driven
+    if driven or not track:
+        return
     for url in sorted(state['pending']):
         if not sync_state['enabled']:
             return
         try:
-            if apply_wled(url, state['colors']):
+            if apply_wled(url, state['colors'], state['wled_saved']):
                 state['pending'].discard(url)
         except Exception as error:
             report_error(f'WLED {url}', error)
 
+def restore(state):
+    for url in list(state['ledfx']):
+        try:
+            stop_ledfx(url, state['ledfx_saved'].get(url, {}))
+        except (requests.ConnectionError, requests.Timeout):
+            continue  # ledfx reactivates its virtuals on start, so stop them then
+        except Exception as error:
+            report_error(f'LedFx {url}', error)
+            continue
+        del state['ledfx'][url]
+        state['ledfx_saved'].pop(url, None)
+    for url, before in list(state['wled_saved'].items()):
+        try:
+            requests.post(f"{url}/json/state", json=before, timeout=5).raise_for_status()
+            del state['wled_saved'][url]
+        except Exception as error:
+            report_error(f'WLED {url}', error)
+    state.update(id=None, colors=None, pending=set())
+
 def sync_loop():
-    state = {'id': None, 'colors': None, 'pending': set()}
+    state = new_state()
     while True:
-        if sync_state['enabled']:
-            sync_once(state)
-        else:
-            state['id'] = None  # reapply when sync is turned back on
-        time.sleep(5)
+        wake.clear()
+        try:
+            if sync_state['enabled']:
+                sync_once(state)
+            else:
+                restore(state)
+        except Exception as error:
+            report_error('Sync', error)
+        wake.wait(5)
 
 def main():
     import logging
