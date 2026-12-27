@@ -56,7 +56,7 @@ uv run wled-album-sync.py
 
 ### http control
 
-the app exposes an http server (default port 8080, configurable via `HTTP_PORT` env var) to toggle syncing on/off:
+the app exposes an http server (default port 8080, configurable via `HTTP_PORT` env var) to toggle syncing on/off. it starts off:
 
 ```bash
 # toggle sync on/off

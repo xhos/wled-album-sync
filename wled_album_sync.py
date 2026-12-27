@@ -33,7 +33,7 @@ config = {
 }
 
 token_state = {'token': None, 'expires_at': 0}
-sync_state = {'enabled': True}
+sync_state = {'enabled': False}
 
 app = Flask(__name__)
 
