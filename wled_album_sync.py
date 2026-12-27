@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import base64
+import colorsys
 import requests
 from io import BytesIO
 from PIL import Image
@@ -127,15 +128,14 @@ def saturation(c):
     mx, mn = max(c), min(c)
     return 0 if mx == 0 else (mx - mn) / mx
 
-def normalize(c, target=140):
-    b = brightness(c)
-    if b == 0:
-        return c
-    s = target / b
-    return tuple(min(255, int(x * s)) for x in c)
+def vivid(c):
+    # muted colors look white on leds: keep the hue, push saturation, max out value
+    h, s, _ = colorsys.rgb_to_hsv(*(x / 255 for x in c))
+    return tuple(round(x * 255) for x in colorsys.hsv_to_rgb(h, min(1, 0.6 + 0.6 * s), 1))
 
-def distance(c1, c2):
-    return sum((a - b) ** 2 for a, b in zip(c1, c2)) ** 0.5
+def hue_distance(c1, c2):
+    h1, h2 = (colorsys.rgb_to_hsv(*(x / 255 for x in c))[0] * 360 for c in (c1, c2))
+    return min(abs(h1 - h2), 360 - abs(h1 - h2))
 
 def frequency(img, color, tol=30):
     small = img.resize((100, 100))
@@ -154,22 +154,24 @@ def extract_colors(img, n=5):
     candidates = []
     for c in palette:
         s = saturation(c)
-        b = brightness(c)
         f = frequency(img, c)
-        if b < 20 or s < 0.25 or f < 0.02:
+        if brightness(c) < 20 or s < 0.25 or f < 0.02:
             continue
-        score = f * 2.0 + s * 0.5
-        candidates.append((c, score))
+        candidates.append((c, f * s))
     candidates.sort(key=lambda x: x[1], reverse=True)
     if not candidates:
         return [(80, 80, 80), (180, 180, 180), (80, 80, 80)]
-    filtered = [candidates[0][0]]
-    for c, _ in candidates[1:]:
-        if len(filtered) >= n:
-            break
-        if min(distance(c, fc) for fc in filtered) > 100:
-            filtered.append(c)
-    return [normalize(c, 140) for c in filtered]
+    # shades of one hue count together, so a gradient beats a small solid patch
+    groups = []
+    for c, score in candidates:
+        for group in groups:
+            if hue_distance(c, group[0]) < 20:
+                group[1] += score
+                break
+        else:
+            groups.append([c, score])
+    groups.sort(key=lambda x: x[1], reverse=True)
+    return [vivid(c) for c, _ in groups[:n]]
 
 def apply_wled(url, colors):
     # while something streams to the strip, leave it alone and retry once it stops
